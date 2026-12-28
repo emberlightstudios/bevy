@@ -1702,6 +1702,28 @@ category = "3D Rendering"
 wasm = true
 
 [[example]]
+name = "translucent_window"
+path = "examples/3d/translucent_window.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.translucent_window]
+name = "Translucent Window Shadows"
+description = "A directional light casting four coloured shadows through a four-pane translucent window"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
+name = "translucent_half_cubes"
+path = "examples/3d/translucent_half_cubes.rs"
+doc-scrape-examples = true
+
+[package.metadata.example.translucent_half_cubes]
+name = "Translucent Half-Cube Shadows"
+description = "A point light inside two half-cubes, one opaque and one red translucent"
+category = "3D Rendering"
+wasm = false
+
+[[example]]
 name = "two_passes"
 path = "examples/3d/two_passes.rs"
 doc-scrape-examples = true

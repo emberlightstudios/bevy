@@ -493,8 +493,19 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        var transmittance = vec3<f32>(1.0);
+        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            transmittance = shadows::fetch_point_transmittance(
+                light_id,
+                in.world_position,
+                in.world_normal,
+            );
+        }
+
         let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
-        direct_light += light_contrib * shadow;
+        direct_light += light_contrib * shadow * transmittance;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -554,8 +565,19 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        var transmittance = vec3<f32>(1.0);
+        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            transmittance = shadows::fetch_spot_transmittance(
+                light_id,
+                in.world_position,
+                in.world_normal,
+            );
+        }
+
         let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
-        direct_light += light_contrib * shadow;
+        direct_light += light_contrib * shadow * transmittance;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
@@ -618,11 +640,23 @@ fn apply_pbr_lighting(
             shadow *= calculate_contact_shadow(in.world_position.xyz, in.frag_coord.xy, L, contact_shadow_steps);
         }
 
+        var transmittance = vec3<f32>(1.0);
+        if ((in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*light).flags &
+                    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            transmittance = shadows::fetch_directional_transmittance(
+                i,
+                in.world_position,
+                in.world_normal,
+                view_z,
+            );
+        }
+
         var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);
 
         @if(DIRECTIONAL_LIGHT_SHADOW_MAP_DEBUG_CASCADES)
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
-        direct_light += light_contrib * shadow;
+        direct_light += light_contrib * shadow * transmittance;
 
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated

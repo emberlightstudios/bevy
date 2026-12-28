@@ -63,6 +63,15 @@ pub struct SpotLight {
     /// number of lights with shadows enabled to one or two at most.
     pub shadow_maps_enabled: bool,
 
+    /// Whether `AlphaMode::Blend` materials cast coloured, partially transparent
+    /// shadows instead of opaque depth shadows.
+    ///
+    /// The material's base colour and alpha attenuate the light, and overlapping
+    /// panes multiply their transmittances. Opaque and alpha-masked materials
+    /// still cast full shadows. Only has an effect while `shadow_maps_enabled`
+    /// is true and the material supplies a shadow transmission shader.
+    pub translucent_shadows: bool,
+
     /// Whether this light casts contact shadows. Cameras must also have the `ContactShadows`
     /// component.
     pub contact_shadows_enabled: bool,
@@ -156,6 +165,7 @@ impl Default for SpotLight {
             range: 20.0,
             radius: 0.0,
             shadow_maps_enabled: false,
+            translucent_shadows: false,
             contact_shadows_enabled: false,
             affects_lightmapped_mesh_diffuse: true,
             shadow_depth_bias: Self::DEFAULT_SHADOW_DEPTH_BIAS,

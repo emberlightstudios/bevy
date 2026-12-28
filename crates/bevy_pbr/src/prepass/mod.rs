@@ -9,7 +9,8 @@ use crate::{
     MeshPipeline, MeshPipelineKey, PreparedMaterial, PrepassAlphaMaskDrawFunction,
     PrepassFragmentShader, PrepassOpaqueDepthOnlyDrawFunction, PrepassOpaqueDrawFunction,
     PrepassVertexShader, RenderLightmaps, RenderMaterialInstances, RenderMeshInstanceFlags,
-    RenderMeshInstances, SetMaterialBindGroup, SetMeshBindGroup, ShadowView,
+    RenderMeshInstances, SetMaterialBindGroup, SetMeshBindGroup, ShadowTransmissionFragmentShader,
+    ShadowView, SHADOW_TRANSMISSION_BLEND, SHADOW_TRANSMISSION_MAP_FORMAT,
     VISIBILITY_RANGES_BINDING_INDEX,
 };
 use bevy_app::{App, Plugin, PreUpdate};
@@ -607,12 +608,22 @@ impl PrepassPipeline {
         );
         bind_group_layouts.insert(2, bind_group);
         let vertex_buffer_layout = layout.0.get_layout(&vertex_attributes)?;
-        // Setup prepass fragment targets - normals in slot 0 (or None if not needed), motion vectors in slot 1
-        let mut targets = prepass_target_descriptors(
-            mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS),
-            mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS),
-            mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS),
-        );
+        let shadow_transmission = mesh_key.contains(MeshPipelineKey::SHADOW_TRANSMISSION);
+        // Setup prepass fragment targets - normals in slot 0 (or None if not needed), motion vectors in slot 1.
+        // Shadow transmission writes a single transmittance target instead.
+        let mut targets = if shadow_transmission {
+            vec![Some(ColorTargetState {
+                format: SHADOW_TRANSMISSION_MAP_FORMAT,
+                blend: Some(SHADOW_TRANSMISSION_BLEND),
+                write_mask: ColorWrites::ALL,
+            })]
+        } else {
+            prepass_target_descriptors(
+                mesh_key.contains(MeshPipelineKey::NORMAL_PREPASS),
+                mesh_key.contains(MeshPipelineKey::MOTION_VECTOR_PREPASS),
+                mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS),
+            )
+        };
 
         if targets.iter().all(Option::is_none) {
             // if no targets are required then clear the list, so that no fragment shader is required
@@ -624,7 +635,8 @@ impl PrepassPipeline {
         // is enabled, visibility range dithering is enabled, the material uses alpha cutoff
         // values and doesn't rely on the standard prepass shader, or we are emulating unclipped
         // depth in the fragment shader.
-        let fragment_required = !targets.is_empty()
+        let fragment_required = shadow_transmission
+            || !targets.is_empty()
             || emulate_unclipped_depth
             || mesh_key.contains(MeshPipelineKey::VISIBILITY_RANGE_DITHER)
             || (mesh_key.contains(MeshPipelineKey::MAY_DISCARD)
@@ -634,7 +646,12 @@ impl PrepassPipeline {
 
         let fragment = fragment_required.then(|| {
             // Use the fragment shader from the material
-            let frag_shader_handle = if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
+            let frag_shader_handle = if shadow_transmission {
+                match material_properties.get_shader(ShadowTransmissionFragmentShader) {
+                    Some(frag_shader_handle) => frag_shader_handle,
+                    None => self.default_prepass_shader.clone(),
+                }
+            } else if mesh_key.contains(MeshPipelineKey::DEFERRED_PREPASS) {
                 match material_properties.get_shader(DeferredFragmentShader) {
                     Some(frag_shader_handle) => frag_shader_handle,
                     None => self.default_prepass_shader.clone(),
@@ -682,8 +699,12 @@ impl PrepassPipeline {
                 ..default()
             },
             depth_stencil: Some(DepthStencilState {
-                format: CORE_3D_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
+                format: if shadow_transmission {
+                    crate::CORE_3D_SHADOW_MAP_FORMAT
+                } else {
+                    CORE_3D_DEPTH_FORMAT
+                },
+                depth_write_enabled: Some(!shadow_transmission),
                 depth_compare: Some(CompareFunction::GreaterEqual),
                 stencil: StencilState {
                     front: StencilFaceState::IGNORE,
@@ -702,7 +723,11 @@ impl PrepassPipeline {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
-            label: Some("prepass_pipeline".into()),
+            label: Some(if shadow_transmission {
+                "shadow_transmission_pipeline".into()
+            } else {
+                "prepass_pipeline".into()
+            }),
             ..default()
         };
         Ok(descriptor)

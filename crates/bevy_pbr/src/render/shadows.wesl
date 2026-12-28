@@ -1,5 +1,9 @@
 import package::render::{
-    mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
+    mesh_view_types::{
+        DIRECTIONAL_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT,
+        POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE,
+        POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT,
+    },
     mesh_view_bindings as view_bindings,
     shadow_sampling::{
         SPOT_SHADOW_TEXEL_SIZE, sample_shadow_cubemap, sample_shadow_cubemap_pcss,
@@ -13,6 +17,97 @@ import bevy_render::{
 };
 
 const flip_z: vec3<f32> = vec3<f32>(1.0, 1.0, -1.0);
+
+fn sample_point_transmittance(light_local: vec3<f32>, light_id: u32) -> vec3<f32> {
+@if(NO_CUBE_ARRAY_TEXTURES_SUPPORT)
+    return textureSampleLevel(
+        view_bindings::point_shadow_transmittance_textures,
+        view_bindings::linear_sampler,
+        light_local,
+        0.0,
+    ).rgb;
+@else
+    return textureSampleLevel(
+        view_bindings::point_shadow_transmittance_textures,
+        view_bindings::linear_sampler,
+        light_local,
+        i32(light_id),
+        0.0,
+    ).rgb;
+}
+
+fn sample_directional_transmittance(light_local: vec2<f32>, array_index: i32) -> vec3<f32> {
+@if(NO_ARRAY_TEXTURES_SUPPORT)
+    return textureSampleLevel(
+        view_bindings::directional_shadow_transmittance_textures,
+        view_bindings::linear_sampler,
+        light_local,
+        0.0,
+    ).rgb;
+@else
+    return textureSampleLevel(
+        view_bindings::directional_shadow_transmittance_textures,
+        view_bindings::linear_sampler,
+        light_local,
+        array_index,
+        0.0,
+    ).rgb;
+}
+
+fn fetch_point_transmittance(
+    light_id: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+) -> vec3<f32> {
+    let light = &view_bindings::clustered_lights.data[light_id];
+    if ((*light).flags & POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) == 0u {
+        return vec3<f32>(1.0);
+    }
+
+    let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
+    let surface_to_light_abs = abs(surface_to_light);
+    let distance_to_light = max(
+        surface_to_light_abs.x,
+        max(surface_to_light_abs.y, surface_to_light_abs.z),
+    );
+    let normal_offset = (*light).shadow_normal_bias * distance_to_light * surface_normal.xyz;
+    let depth_offset = (*light).shadow_depth_bias * normalize(surface_to_light.xyz);
+    let offset_position = frag_position.xyz + normal_offset + depth_offset;
+    let frag_ls = offset_position.xyz - (*light).position_radius.xyz;
+    return sample_point_transmittance(frag_ls * flip_z, light_id);
+}
+
+fn fetch_spot_transmittance(
+    light_id: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+) -> vec3<f32> {
+    let light = &view_bindings::clustered_lights.data[light_id];
+    if ((*light).flags & POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) == 0u {
+        return vec3<f32>(1.0);
+    }
+
+    let surface_to_light = (*light).position_radius.xyz - frag_position.xyz;
+    var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
+    spot_dir.y = sqrt(max(0.0, 1.0 - spot_dir.x * spot_dir.x - spot_dir.z * spot_dir.z));
+    if (((*light).flags & POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u) {
+        spot_dir.y = -spot_dir.y;
+    }
+
+    let fwd = -spot_dir;
+    let distance_to_light = dot(fwd, surface_to_light);
+    let offset_position =
+        -surface_to_light
+        + ((*light).shadow_depth_bias * normalize(surface_to_light))
+        + (surface_normal.xyz * (*light).shadow_normal_bias) * distance_to_light;
+    let light_inv_rot = orthonormalize(fwd);
+    let projected_position = offset_position * light_inv_rot;
+    let f_div_minus_z = 1.0 / ((*light).spot_light_tan_angle * -projected_position.z);
+    let shadow_xy_ndc = projected_position.xy * f_div_minus_z;
+    let shadow_uv = shadow_xy_ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5, 0.5);
+    let array_index = i32(light_id) + view_bindings::lights.spot_light_shadowmap_offset;
+    return sample_directional_transmittance(shadow_uv, array_index);
+}
 
 fn fetch_point_shadow(
     light_id: u32,
@@ -217,6 +312,68 @@ fn sample_directional_cascade(
         frag_coord_xy,
         texel_size,
     );
+}
+
+fn sample_directional_cascade_transmittance(
+    light_id: u32,
+    cascade_index: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+) -> vec3<f32> {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    let cascade = &(*light).cascades[cascade_index];
+    let normal_offset = (*light).shadow_normal_bias * (*cascade).texel_size * surface_normal.xyz;
+    let depth_offset = (*light).shadow_depth_bias * (*light).direction_to_light.xyz;
+    let offset_position = vec4<f32>(frag_position.xyz + normal_offset + depth_offset, frag_position.w);
+    let light_local = world_to_directional_light_local(light_id, cascade_index, offset_position);
+    if (light_local.w == 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let array_index = i32((*light).depth_texture_base_index + cascade_index);
+    return sample_directional_transmittance(light_local.xy, array_index);
+}
+
+fn fetch_directional_transmittance(
+    light_id: u32,
+    frag_position: vec4<f32>,
+    surface_normal: vec3<f32>,
+    view_z: f32,
+) -> vec3<f32> {
+    let light = &view_bindings::lights.directional_lights[light_id];
+    if ((*light).flags & DIRECTIONAL_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) == 0u {
+        return vec3<f32>(1.0);
+    }
+    let cascade_index = get_cascade_index(light_id, view_z);
+    if (cascade_index >= (*light).num_cascades) {
+        return vec3<f32>(1.0);
+    }
+
+    var transmittance = sample_directional_cascade_transmittance(
+        light_id,
+        cascade_index,
+        frag_position,
+        surface_normal,
+    );
+
+    let next_cascade_index = cascade_index + 1u;
+    if (next_cascade_index < (*light).num_cascades) {
+        let this_far_bound = (*light).cascades[cascade_index].far_bound;
+        let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
+        if (-view_z >= next_near_bound) {
+            let next_transmittance = sample_directional_cascade_transmittance(
+                light_id,
+                next_cascade_index,
+                frag_position,
+                surface_normal,
+            );
+            transmittance = mix(
+                transmittance,
+                next_transmittance,
+                (-view_z - next_near_bound) / (this_far_bound - next_near_bound),
+            );
+        }
+    }
+    return transmittance;
 }
 
 fn fetch_directional_shadow(

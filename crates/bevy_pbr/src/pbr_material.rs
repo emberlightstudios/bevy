@@ -1475,6 +1475,12 @@ impl Material for StandardMaterial {
         shader_ref(bevy_asset::embedded_path!("render/pbr_prepass.wesl"))
     }
 
+    fn shadow_transmission_fragment_shader() -> ShaderRef {
+        shader_ref(bevy_asset::embedded_path!(
+            "render/pbr_shadow_transmission.wesl"
+        ))
+    }
+
     fn deferred_fragment_shader() -> ShaderRef {
         shader_ref(bevy_asset::embedded_path!("render/pbr.wesl"))
     }

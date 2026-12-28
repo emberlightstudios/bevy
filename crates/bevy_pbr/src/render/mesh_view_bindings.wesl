@@ -19,6 +19,14 @@ enable wgpu_binding_array;
 @group(0) @binding(4) var directional_shadow_textures: texture_depth_2d;
 @else
 @group(0) @binding(4) var directional_shadow_textures: texture_depth_2d_array;
+@if(NO_CUBE_ARRAY_TEXTURES_SUPPORT)
+@group(0) @binding(33) var point_shadow_transmittance_textures: texture_cube<f32>;
+@else
+@group(0) @binding(33) var point_shadow_transmittance_textures: texture_cube_array<f32>;
+@if(NO_ARRAY_TEXTURES_SUPPORT)
+@group(0) @binding(34) var directional_shadow_transmittance_textures: texture_2d<f32>;
+@else
+@group(0) @binding(34) var directional_shadow_transmittance_textures: texture_2d_array<f32>;
 
 @if(AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3) {
 @group(0) @binding(5) var<storage> clustered_lights: types::ClusteredLights;

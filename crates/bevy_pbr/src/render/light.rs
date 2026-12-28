@@ -70,6 +70,7 @@ use bevy_render::{
 use bevy_shape::{HalfSpace, ViewFrustum};
 use bevy_transform::{components::GlobalTransform, prelude::Transform};
 use bevy_utils::default;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{any::TypeId, hash::Hash, mem, ops::Range};
 use decal::clustered::RenderClusteredDecals;
 #[cfg(feature = "trace")]
@@ -86,6 +87,7 @@ pub struct ExtractedPointLight {
     pub radius: f32,
     pub transform: GlobalTransform,
     pub shadow_maps_enabled: bool,
+    pub translucent_shadows: bool,
     pub contact_shadows_enabled: bool,
     pub shadow_depth_bias: f32,
     pub shadow_normal_bias: f32,
@@ -114,6 +116,7 @@ pub struct ExtractedDirectionalLight {
     pub illuminance: f32,
     pub transform: GlobalTransform,
     pub shadow_maps_enabled: bool,
+    pub translucent_shadows: bool,
     pub contact_shadows_enabled: bool,
     pub volumetric: bool,
     /// whether this directional light contributes diffuse light to lightmapped
@@ -142,6 +145,7 @@ bitflags::bitflags! {
         const CONTACT_SHADOWS_ENABLED           = 1 << 4;
         const SPOT_LIGHT                        = 1 << 5;
         const RECT_LIGHT                        = 1 << 6;
+        const TRANSLUCENT_SHADOWS               = 1 << 7;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -179,6 +183,7 @@ bitflags::bitflags! {
         const VOLUMETRIC                        = 1 << 1;
         const AFFECTS_LIGHTMAPPED_MESH_DIFFUSE  = 1 << 2;
         const CONTACT_SHADOWS_ENABLED           = 1 << 3;
+        const TRANSLUCENT_SHADOWS               = 1 << 4;
         const NONE                              = 0;
         const UNINITIALIZED                     = 0xFFFF;
     }
@@ -563,6 +568,7 @@ pub fn extract_lights(
             radius: point_light.radius,
             transform: *transform,
             shadow_maps_enabled: point_light.shadow_maps_enabled,
+            translucent_shadows: point_light.translucent_shadows,
             contact_shadows_enabled: point_light.contact_shadows_enabled,
             shadow_depth_bias: point_light.shadow_depth_bias,
             // The factor of SQRT_2 is for the worst-case diagonal offset
@@ -702,6 +708,7 @@ pub fn extract_lights(
             radius: spot_light.radius,
             transform: *transform,
             shadow_maps_enabled: spot_light.shadow_maps_enabled,
+            translucent_shadows: spot_light.translucent_shadows,
             contact_shadows_enabled: spot_light.contact_shadows_enabled,
             shadow_depth_bias: spot_light.shadow_depth_bias,
             // The factor of SQRT_2 is for the worst-case diagonal offset
@@ -861,6 +868,7 @@ pub fn extract_lights(
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadow_size: None,
             shadow_maps_enabled: directional_light.shadow_maps_enabled,
+            translucent_shadows: directional_light.translucent_shadows,
             contact_shadows_enabled: directional_light.contact_shadows_enabled,
             shadow_depth_bias: directional_light.shadow_depth_bias,
             // The factor of SQRT_2 is for the worst-case diagonal offset
@@ -984,15 +992,61 @@ pub struct PointAndSpotLightViewEntities(Vec<Entity>);
 #[derive(Component)]
 pub struct ShadowView {
     pub depth_attachment: DepthStencilViewAttachment,
+    pub transmittance_attachment: ShadowTransmissionAttachment,
+    pub translucent_shadows: bool,
     pub pass_name: String,
+}
+
+/// Colour attachment for one shadow map layer's transmittance target.
+///
+/// The first draw in a frame clears the layer to white (fully transmitted);
+/// later draws load it and multiply their transmittance into it.
+#[derive(Clone)]
+pub struct ShadowTransmissionAttachment {
+    view: TextureView,
+    is_first_call: Arc<AtomicBool>,
+}
+
+impl ShadowTransmissionAttachment {
+    fn new(view: TextureView) -> Self {
+        Self {
+            view,
+            is_first_call: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn get_attachment(&self) -> RenderPassColorAttachment<'_> {
+        let first_call = self.is_first_call.fetch_and(false, Ordering::SeqCst);
+        RenderPassColorAttachment {
+            view: &self.view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations {
+                load: if first_call {
+                    LoadOp::Clear(wgpu_types::Color::WHITE)
+                } else {
+                    LoadOp::Load
+                },
+                store: StoreOp::Store,
+            },
+        }
+    }
+
+    fn prepare_for_new_frame(&self) {
+        self.is_first_call.store(true, Ordering::SeqCst);
+    }
 }
 
 #[derive(Component)]
 pub struct ViewShadowBindings {
     pub point_light_depth_texture: Texture,
     pub point_light_depth_texture_view: TextureView,
+    pub point_light_transmittance_texture: Texture,
+    pub point_light_transmittance_texture_view: TextureView,
     pub directional_light_depth_texture: Texture,
     pub directional_light_depth_texture_view: TextureView,
+    pub directional_light_transmittance_texture: Texture,
+    pub directional_light_transmittance_texture_view: TextureView,
 }
 
 /// A component that holds the shadow cascade views for all shadow cascades
@@ -1057,6 +1111,7 @@ pub fn prepare_lights(
     point_light_shadow_map: Res<PointLightShadowMap>,
     directional_light_shadow_map: Res<DirectionalLightShadowMap>,
     mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
+    mut shadow_transmission_render_phases: ResMut<ViewBinnedRenderPhases<ShadowTransmission>>,
     (
         mut max_directional_lights_warning_emitted,
         mut max_rect_lights_warning_emitted,
@@ -1304,6 +1359,10 @@ pub fn prepare_lights(
             flags |= PointLightFlags::CONTACT_SHADOWS_ENABLED;
         }
 
+        if light.translucent_shadows && light.shadow_maps_enabled {
+            flags |= PointLightFlags::TRANSLUCENT_SHADOWS;
+        }
+
         let cube_face_projection = proj::perspective_infinite_reverse(
             core::f32::consts::FRAC_PI_2,
             1.0,
@@ -1526,6 +1585,40 @@ pub fn prepare_lights(
                 swizzle: Default::default(),
             });
 
+    let point_light_transmittance_texture = texture_cache.get(
+        &render_device,
+        TextureDescriptor {
+            size: Extent3d {
+                width: point_shadow_map_size,
+                height: point_shadow_map_size,
+                depth_or_array_layers: point_light_shadow_maps_count.max(1) as u32 * 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: SHADOW_TRANSMISSION_MAP_FORMAT,
+            label: Some("point_light_shadow_transmittance_texture"),
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(point_light_view_dimension),
+        },
+    );
+
+    let point_light_transmittance_texture_view = point_light_transmittance_texture
+        .texture
+        .create_view(&TextureViewDescriptor {
+            label: Some("point_light_shadow_transmittance_array_texture_view"),
+            format: None,
+            dimension: Some(point_light_view_dimension),
+            usage: None,
+            aspect: TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+            swizzle: Default::default(),
+        });
+
     let directional_and_spot_count =
         num_directional_cascades_enabled + spot_light_shadow_maps_count;
     let directional_shadow_map_size = if directional_and_spot_count == 0 {
@@ -1578,6 +1671,40 @@ pub fn prepare_lights(
                 swizzle: Default::default(),
             });
 
+    let directional_light_transmittance_texture = texture_cache.get(
+        &render_device,
+        TextureDescriptor {
+            size: Extent3d {
+                width: directional_shadow_map_size,
+                height: directional_shadow_map_size,
+                depth_or_array_layers: directional_and_spot_count.max(1) as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: SHADOW_TRANSMISSION_MAP_FORMAT,
+            label: Some("directional_light_shadow_transmittance_texture"),
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(directional_light_view_dimension),
+        },
+    );
+
+    let directional_light_transmittance_texture_view = directional_light_transmittance_texture
+        .texture
+        .create_view(&TextureViewDescriptor {
+            label: Some("directional_light_shadow_transmittance_array_texture_view"),
+            format: None,
+            dimension: Some(directional_light_view_dimension),
+            usage: None,
+            aspect: TextureAspect::All,
+            base_mip_level: 0,
+            mip_level_count: None,
+            base_array_layer: 0,
+            array_layer_count: None,
+            swizzle: Default::default(),
+        });
+
     let mut live_views = EntityHashSet::with_capacity(views_count);
 
     // TODO: this should select lights based on relevance to the view instead of the first ones that show up in a query
@@ -1617,6 +1744,7 @@ pub fn prepare_lights(
                     &light_view_entities,
                 ),
                 &point_light_depth_texture,
+                &point_light_transmittance_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
                 point_light_shadow_map.size as u32,
                 gpu_preprocessing_support.max_supported_mode,
@@ -1635,6 +1763,7 @@ pub fn prepare_lights(
                     &point_and_spot_light_view_entities.0,
                 ),
                 &point_light_depth_texture,
+                &point_light_transmittance_texture,
                 (light_entity, light_main_entity, light, light_render_layers),
                 point_light_shadow_map.size as u32,
                 gpu_preprocessing_support.max_supported_mode,
@@ -1647,6 +1776,10 @@ pub fn prepare_lights(
             let retained_view_entity =
                 RetainedViewEntity::new(*light_main_entity, None, face_index);
             shadow_render_phases.prepare_for_new_frame(
+                retained_view_entity,
+                gpu_preprocessing_support.max_supported_mode,
+            );
+            shadow_transmission_render_phases.prepare_for_new_frame(
                 retained_view_entity,
                 gpu_preprocessing_support.max_supported_mode,
             );
@@ -1690,6 +1823,7 @@ pub fn prepare_lights(
                 &mut directional_light_depth_attachments,
                 (num_directional_cascades_enabled, light_index),
                 &directional_light_depth_texture,
+                &directional_light_transmittance_texture,
                 view_light_entity,
                 (light_entity, light_main_entity, light, light_render_layers),
                 spot_light_frustum,
@@ -1704,6 +1838,7 @@ pub fn prepare_lights(
                 &mut directional_light_depth_attachments,
                 (num_directional_cascades_enabled, light_index),
                 &directional_light_depth_texture,
+                &directional_light_transmittance_texture,
                 // There should only be one view light entity for spotlights
                 point_and_spot_light_view_entities.0[0],
                 (light_entity, light_main_entity, light, light_render_layers),
@@ -1714,6 +1849,10 @@ pub fn prepare_lights(
         }
 
         shadow_render_phases.prepare_for_new_frame(
+            retained_view_entity,
+            gpu_preprocessing_support.max_supported_mode,
+        );
+        shadow_transmission_render_phases.prepare_for_new_frame(
             retained_view_entity,
             gpu_preprocessing_support.max_supported_mode,
         );
@@ -1813,6 +1952,10 @@ pub fn prepare_lights(
 
             if light.contact_shadows_enabled {
                 flags |= DirectionalLightFlags::CONTACT_SHADOWS_ENABLED;
+            }
+
+            if light.translucent_shadows && light.shadow_maps_enabled {
+                flags |= DirectionalLightFlags::TRANSLUCENT_SHADOWS;
             }
 
             if light.affects_lightmapped_mesh_diffuse {
@@ -1984,6 +2127,23 @@ pub fn prepare_lights(
                     None,
                 );
 
+                let transmittance_texture_view = directional_light_transmittance_texture
+                    .texture
+                    .create_view(&TextureViewDescriptor {
+                        label: Some("directional_light_shadow_transmittance_layer_view"),
+                        format: None,
+                        dimension: Some(TextureViewDimension::D2),
+                        usage: None,
+                        aspect: TextureAspect::All,
+                        base_mip_level: 0,
+                        mip_level_count: None,
+                        base_array_layer: directional_depth_texture_array_index,
+                        array_layer_count: Some(1u32),
+                        swizzle: Default::default(),
+                    });
+                let transmittance_attachment =
+                    ShadowTransmissionAttachment::new(transmittance_texture_view);
+
                 directional_depth_texture_array_index += 1;
 
                 let mut frustum = *frustum;
@@ -2003,6 +2163,8 @@ pub fn prepare_lights(
                 commands.entity(view_light_entity).insert((
                     ShadowView {
                         depth_attachment,
+                        transmittance_attachment,
+                        translucent_shadows: light.translucent_shadows,
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
@@ -2050,6 +2212,8 @@ pub fn prepare_lights(
                 // TODO: Implement GPU culling for shadow passes.
                 shadow_render_phases
                     .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
+                shadow_transmission_render_phases
+                    .prepare_for_new_frame(retained_view_entity, gpu_preprocessing_mode);
                 live_shadow_mapping_lights.insert(retained_view_entity);
             }
         }
@@ -2094,8 +2258,18 @@ pub fn prepare_lights(
             ViewShadowBindings {
                 point_light_depth_texture: point_light_depth_texture.texture.clone(),
                 point_light_depth_texture_view: point_light_depth_texture_view.clone(),
+                point_light_transmittance_texture: point_light_transmittance_texture
+                    .texture
+                    .clone(),
+                point_light_transmittance_texture_view: point_light_transmittance_texture_view
+                    .clone(),
                 directional_light_depth_texture: directional_light_depth_texture.texture.clone(),
                 directional_light_depth_texture_view: directional_light_depth_texture_view.clone(),
+                directional_light_transmittance_texture: directional_light_transmittance_texture
+                    .texture
+                    .clone(),
+                directional_light_transmittance_texture_view:
+                    directional_light_transmittance_texture_view.clone(),
             },
             ViewLightEntities {
                 lights: view_lights,
@@ -2112,6 +2286,9 @@ pub fn prepare_lights(
         existing_shadow_view
             .depth_attachment
             .prepare_for_new_frame();
+        existing_shadow_view
+            .transmittance_attachment
+            .prepare_for_new_frame();
     }
 
     // Despawn light-view entities for views that no longer exist
@@ -2124,6 +2301,8 @@ pub fn prepare_lights(
     }
 
     shadow_render_phases.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
+    shadow_transmission_render_phases
+        .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     light_key_cache.retain(|entity, _| live_shadow_mapping_lights.contains(entity));
     specialized_shadow_material_pipeline_cache
         .retain(|entity, _| live_shadow_mapping_lights.contains(entity));
@@ -2142,6 +2321,7 @@ fn create_point_shadow_maps(
         &Vec<Entity>,
     ),
     point_light_depth_texture: &CachedTexture,
+    point_light_transmittance_texture: &CachedTexture,
     (light_entity, light_main_entity, light, light_render_layers): (
         &Entity,
         &MainEntity,
@@ -2203,6 +2383,23 @@ fn create_point_shadow_maps(
             })
             .clone();
 
+        let transmittance_attachment =
+            point_light_transmittance_texture
+                .texture
+                .create_view(&TextureViewDescriptor {
+                    label: Some("point_light_shadow_transmittance_layer_view"),
+                    format: None,
+                    dimension: Some(TextureViewDimension::D2),
+                    usage: None,
+                    aspect: TextureAspect::All,
+                    base_mip_level: 0,
+                    mip_level_count: None,
+                    base_array_layer,
+                    array_layer_count: Some(1u32),
+                    swizzle: Default::default(),
+                });
+        let transmittance_attachment = ShadowTransmissionAttachment::new(transmittance_attachment);
+
         // Point light shadow maps are shared across all cameras,
         // so the retained view entity must not include the camera.
         let retained_view_entity =
@@ -2211,6 +2408,8 @@ fn create_point_shadow_maps(
         commands.entity(view_light_entity).insert((
             ShadowView {
                 depth_attachment,
+                transmittance_attachment,
+                translucent_shadows: light.translucent_shadows,
                 pass_name: format!(
                     "shadow_point_light_{}_{}",
                     light_index,
@@ -2257,6 +2456,7 @@ fn create_spot_shadow_map(
     directional_light_depth_attachments: &mut HashMap<u32, DepthStencilViewAttachment>,
     (num_directional_cascades_enabled, light_index): (usize, usize),
     directional_light_depth_texture: &CachedTexture,
+    directional_light_transmittance_texture: &CachedTexture,
     view_light_entity: Entity,
     (light_entity, light_main_entity, light, light_render_layers): (
         &Entity,
@@ -2306,10 +2506,29 @@ fn create_spot_shadow_map(
         })
         .clone();
 
+    let transmittance_texture_view =
+        directional_light_transmittance_texture
+            .texture
+            .create_view(&TextureViewDescriptor {
+                label: Some("spot_light_shadow_transmittance_layer_view"),
+                format: None,
+                dimension: Some(TextureViewDimension::D2),
+                usage: None,
+                aspect: TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer,
+                array_layer_count: Some(1u32),
+                swizzle: Default::default(),
+            });
+    let transmittance_attachment = ShadowTransmissionAttachment::new(transmittance_texture_view);
+
     let retained_view_entity = RetainedViewEntity::new(*light_main_entity, None, 0);
     commands.entity(view_light_entity).insert((
         ShadowView {
             depth_attachment,
+            transmittance_attachment,
+            translucent_shadows: light.translucent_shadows,
             pass_name: format!("shadow_spot_light_{light_index}"),
         },
         ExtractedView {
@@ -2364,19 +2583,33 @@ pub struct SpecializedShadowMaterialPipelineCache {
     map: HashMap<RetainedViewEntity, SpecializedShadowMaterialViewPipelineCache>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowCasterPhase {
+    Depth,
+    Transmittance,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpecializedShadowPipeline {
+    pipeline: CachedRenderPipelineId,
+    draw_function: DrawFunctionId,
+    is_depth_only_opaque: bool,
+    phase: ShadowCasterPhase,
+}
+
 #[derive(Deref, DerefMut, Default)]
 pub struct SpecializedShadowMaterialViewPipelineCache {
     #[deref]
-    map: MainEntityHashMap<(CachedRenderPipelineId, DrawFunctionId, bool)>,
+    map: MainEntityHashMap<SpecializedShadowPipeline>,
 }
 
 pub fn check_views_lights_need_specialization(
-    view_light_entities: Query<(&LightEntity, &ExtractedView)>,
+    view_light_entities: Query<(&LightEntity, &ExtractedView, &ShadowView)>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut light_key_cache: ResMut<LightKeyCache>,
     mut dirty_specializations: ResMut<DirtySpecializations>,
 ) {
-    for (light_entity, extracted_view_light) in &view_light_entities {
+    for (light_entity, extracted_view_light, shadow_view) in &view_light_entities {
         if !shadow_render_phases.contains_key(&extracted_view_light.retained_view_entity) {
             continue;
         }
@@ -2390,6 +2623,10 @@ pub fn check_views_lights_need_specialization(
         light_key.set(
             MeshPipelineKey::VIEW_PROJECTION_PERSPECTIVE,
             !is_directional_light,
+        );
+        light_key.set(
+            MeshPipelineKey::TRANSLUCENT_SHADOWS,
+            shadow_view.translucent_shadows,
         );
         if let Some(current_key) =
             light_key_cache.get_mut(&extracted_view_light.retained_view_entity)
@@ -2598,6 +2835,16 @@ pub(crate) fn specialize_shadows(
                     _ => MeshPipelineKey::NONE,
                 };
 
+                if light_key.contains(MeshPipelineKey::TRANSLUCENT_SHADOWS)
+                    && material.properties.alpha_mode == AlphaMode::Blend
+                    && material
+                        .properties
+                        .get_shader(ShadowTransmissionFragmentShader)
+                        .is_some()
+                {
+                    mesh_key |= MeshPipelineKey::SHADOW_TRANSMISSION;
+                }
+
                 if material.properties.prepass_reads_material() {
                     mesh_key |= MeshPipelineKey::PREPASS_READS_MATERIAL;
                 }
@@ -2635,15 +2882,29 @@ pub(crate) fn specialize_shadows(
             .mesh_key
             .contains(MeshPipelineKey::UNCLIPPED_DEPTH_ORTHO)
             && !depth_clip_control_supported;
-        let is_depth_only_opaque = !item
-            .mesh_key
-            .intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
+        let shadow_transmission = item.mesh_key.contains(MeshPipelineKey::SHADOW_TRANSMISSION);
+        let is_depth_only_opaque = !shadow_transmission
+            && !item
+                .mesh_key
+                .intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
             && !emulate_unclipped_depth;
-        let draw_function = if is_depth_only_opaque {
-            item.properties
-                .get_draw_function(ShadowsDepthOnlyDrawFunction)
+        let (draw_function, phase) = if shadow_transmission {
+            (
+                item.properties
+                    .get_draw_function(ShadowsTransmissionDrawFunction),
+                ShadowCasterPhase::Transmittance,
+            )
+        } else if is_depth_only_opaque {
+            (
+                item.properties
+                    .get_draw_function(ShadowsDepthOnlyDrawFunction),
+                ShadowCasterPhase::Depth,
+            )
         } else {
-            item.properties.get_draw_function(ShadowsDrawFunction)
+            (
+                item.properties.get_draw_function(ShadowsDrawFunction),
+                ShadowCasterPhase::Depth,
+            )
         };
 
         let Some(draw_function) = draw_function else {
@@ -2658,7 +2919,12 @@ pub(crate) fn specialize_shadows(
                     .or_default()
                     .insert(
                         item.visible_entity,
-                        (pipeline_id, draw_function, is_depth_only_opaque),
+                        SpecializedShadowPipeline {
+                            pipeline: pipeline_id,
+                            draw_function,
+                            is_depth_only_opaque,
+                            phase,
+                        },
                     );
             }
             Err(err) => error!("{}", err),
@@ -2679,6 +2945,7 @@ pub fn queue_shadows(
     render_materials: Res<ErasedRenderAssets<PreparedMaterial>>,
     render_material_instances: Res<RenderMaterialInstances>,
     mut shadow_render_phases: ResMut<ViewBinnedRenderPhases<Shadow>>,
+    mut shadow_transmission_render_phases: ResMut<ViewBinnedRenderPhases<ShadowTransmission>>,
     gpu_preprocessing_support: Res<GpuPreprocessingSupport>,
     mesh_allocator: Res<MeshAllocator>,
     view_light_entities: Query<(&LightEntity, &ExtractedView, &RenderLayers)>,
@@ -2691,6 +2958,11 @@ pub fn queue_shadows(
     for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)
+        else {
+            continue;
+        };
+        let Some(shadow_transmission_phase) =
+            shadow_transmission_render_phases.get_mut(&extracted_view_light.retained_view_entity)
         else {
             continue;
         };
@@ -2721,6 +2993,7 @@ pub fn queue_shadows(
             .iter_to_dequeue(extracted_view_light.retained_view_entity, visible_entities)
         {
             shadow_phase.remove(main_entity);
+            shadow_transmission_phase.remove(main_entity);
         }
 
         // Now iterate through all newly-visible entities and those needing respecialization.
@@ -2730,11 +3003,12 @@ pub fn queue_shadows(
             &view_pending_shadow_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
-            let Some(&(pipeline_id, draw_function, is_depth_only_opaque)) =
-                view_specialized_material_pipeline_cache.get(main_entity)
-            else {
+            let Some(pipeline) = view_specialized_material_pipeline_cache.get(main_entity) else {
                 continue;
             };
+            let pipeline_id = pipeline.pipeline;
+            let draw_function = pipeline.draw_function;
+            let is_depth_only_opaque = pipeline.is_depth_only_opaque;
 
             let Some(mesh_instance) = render_mesh_instances.render_mesh_queue_data(*main_entity)
             else {
@@ -2788,19 +3062,104 @@ pub fn queue_shadows(
                 slabs: mesh_slabs,
             };
 
-            shadow_phase.add(
-                batch_set_key,
-                ShadowBinKey {
-                    asset_id: mesh_instance.mesh_asset_id().into(),
-                },
-                (*render_entity, *main_entity),
-                mesh_instance.current_uniform_index,
-                BinnedRenderPhaseType::mesh(
-                    mesh_instance.should_batch(),
-                    &gpu_preprocessing_support,
-                ),
+            let bin_key = ShadowBinKey {
+                asset_id: mesh_instance.mesh_asset_id().into(),
+            };
+            let phase_type = BinnedRenderPhaseType::mesh(
+                mesh_instance.should_batch(),
+                &gpu_preprocessing_support,
             );
+            match pipeline.phase {
+                ShadowCasterPhase::Depth => shadow_phase.add(
+                    batch_set_key,
+                    bin_key,
+                    (*render_entity, *main_entity),
+                    mesh_instance.current_uniform_index,
+                    phase_type,
+                ),
+                ShadowCasterPhase::Transmittance => shadow_transmission_phase.add(
+                    batch_set_key,
+                    bin_key,
+                    (*render_entity, *main_entity),
+                    mesh_instance.current_uniform_index,
+                    phase_type,
+                ),
+            }
         }
+    }
+}
+
+/// Shadow casters that write transmittance into the colour shadow map.
+pub struct ShadowTransmission {
+    pub batch_set_key: ShadowBatchSetKey,
+    pub bin_key: ShadowBinKey,
+    pub representative_entity: (Entity, MainEntity),
+    pub batch_range: Range<u32>,
+    pub extra_index: PhaseItemExtraIndex,
+}
+
+impl PhaseItem for ShadowTransmission {
+    #[inline]
+    fn entity(&self) -> Entity {
+        self.representative_entity.0
+    }
+
+    fn main_entity(&self) -> MainEntity {
+        self.representative_entity.1
+    }
+
+    #[inline]
+    fn draw_function(&self) -> DrawFunctionId {
+        self.batch_set_key.draw_function
+    }
+
+    #[inline]
+    fn batch_range(&self) -> &Range<u32> {
+        &self.batch_range
+    }
+
+    #[inline]
+    fn batch_range_mut(&mut self) -> &mut Range<u32> {
+        &mut self.batch_range
+    }
+
+    #[inline]
+    fn extra_index(&self) -> PhaseItemExtraIndex {
+        self.extra_index.clone()
+    }
+
+    #[inline]
+    fn batch_range_and_extra_index_mut(&mut self) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+        (&mut self.batch_range, &mut self.extra_index)
+    }
+}
+
+impl BinnedPhaseItem for ShadowTransmission {
+    type BatchSetKey = ShadowBatchSetKey;
+    type BinKey = ShadowBinKey;
+
+    #[inline]
+    fn new(
+        batch_set_key: Self::BatchSetKey,
+        bin_key: Self::BinKey,
+        representative_entity: (Entity, MainEntity),
+        batch_range: Range<u32>,
+        extra_index: PhaseItemExtraIndex,
+    ) -> Self {
+        ShadowTransmission {
+            batch_set_key,
+            bin_key,
+            representative_entity,
+            batch_range,
+            extra_index,
+        }
+    }
+}
+
+impl CachedRenderPipelinePhaseItem for ShadowTransmission {
+    #[inline]
+    fn cached_pipeline(&self) -> CachedRenderPipelineId {
+        self.batch_set_key.pipeline
     }
 }
 
@@ -2932,6 +3291,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     world: &World,
     view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    shadow_transmission_render_phases: Res<ViewBinnedRenderPhases<ShadowTransmission>>,
     mut ctx: RenderContext,
 ) {
     let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
@@ -2943,6 +3303,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         occlusion_culling,
         world,
         &shadow_render_phases,
+        &shadow_transmission_render_phases,
         &mut ctx,
     );
 }
@@ -2962,6 +3323,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         Has<NoIndirectDrawing>,
     )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    shadow_transmission_render_phases: Res<ViewBinnedRenderPhases<ShadowTransmission>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -3025,6 +3387,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             occlusion_culling,
             world,
             &shadow_render_phases,
+            &shadow_transmission_render_phases,
             &mut ctx,
         );
     }
@@ -3040,6 +3403,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     occlusion_culling: bool,
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
+    shadow_transmission_render_phases: &ViewBinnedRenderPhases<ShadowTransmission>,
     ctx: &mut RenderContext,
 ) {
     if IS_LATE && !occlusion_culling {
@@ -3054,19 +3418,40 @@ fn view_shadow_pass<const IS_LATE: bool>(
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
-    let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
+    {
+        let depth_stencil_attachment =
+            Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
 
+        let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some(&view_light.pass_name),
+            color_attachments: &[],
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+            error!("Error encountered while rendering the shadow phase {err:?}");
+        }
+    }
+
+    let transmission_attachment = view_light.transmittance_attachment.get_attachment();
+    let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some(&view_light.pass_name),
-        color_attachments: &[],
+        label: Some(&format!("{}_transmittance", view_light.pass_name)),
+        color_attachments: &[Some(transmission_attachment)],
         depth_stencil_attachment,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
     });
 
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
-        error!("Error encountered while rendering the shadow phase {err:?}");
+    if let Some(transmission_phase) =
+        shadow_transmission_render_phases.get(&extracted_light_view.retained_view_entity)
+        && let Err(err) = transmission_phase.render(&mut render_pass, world, view_light_entity)
+    {
+        error!("Error encountered while rendering the shadow transmission phase {err:?}");
     }
 }
 

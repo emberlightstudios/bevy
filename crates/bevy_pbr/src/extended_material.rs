@@ -79,6 +79,13 @@ pub trait MaterialExtension: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Returns this material's shadow transmission fragment shader. If
+    /// [`ShaderRef::Default`] is returned, the base material shadow transmission
+    /// fragment shader will be used.
+    fn shadow_transmission_fragment_shader() -> ShaderRef {
+        ShaderRef::Default
+    }
+
     /// Returns this material's deferred vertex shader. If [`ShaderRef::Default`] is returned, the base material deferred vertex shader
     /// will be used.
     fn deferred_vertex_shader() -> ShaderRef {
@@ -280,6 +287,13 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
     fn prepass_fragment_shader() -> ShaderRef {
         match E::prepass_fragment_shader() {
             ShaderRef::Default => B::prepass_fragment_shader(),
+            specified => specified,
+        }
+    }
+
+    fn shadow_transmission_fragment_shader() -> ShaderRef {
+        match E::shadow_transmission_fragment_shader() {
+            ShaderRef::Default => B::shadow_transmission_fragment_shader(),
             specified => specified,
         }
     }

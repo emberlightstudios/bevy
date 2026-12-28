@@ -23,7 +23,7 @@ use bevy_ecs::{
 };
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
-    labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
+    labels::{DrawFunctionLabel, InternedDrawFunctionLabel, InternedShaderLabel, ShaderLabel},
     MaterialProperties, OpaqueRendererMethod, RenderPhaseType,
 };
 use bevy_math::{Affine3, Affine3Ext as _};
@@ -226,6 +226,18 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// Returns this material's shadow transmission fragment shader. If
+    /// [`ShaderRef::Default`] is returned, the material keeps casting ordinary
+    /// opaque depth shadows when a light enables `translucent_shadows`.
+    ///
+    /// The shader runs in a shadow map view for [`AlphaMode::Blend`] materials
+    /// and must write a single `@location(0) vec4<f32>` containing RGB light
+    /// transmittance (white is fully transmitted, black is fully blocked) and
+    /// alpha 1.0.
+    fn shadow_transmission_fragment_shader() -> ShaderRef {
+        ShaderRef::Default
+    }
+
     /// Returns this material's deferred vertex shader. If [`ShaderRef::Default`] is returned, the default deferred vertex shader
     /// will be used.
     fn deferred_vertex_shader() -> ShaderRef {
@@ -336,6 +348,10 @@ fn initialize_material_shaders<M: Material>(
     add_shader(MaterialFragmentShader.intern(), M::fragment_shader());
     add_shader(PrepassVertexShader.intern(), M::prepass_vertex_shader());
     add_shader(PrepassFragmentShader.intern(), M::prepass_fragment_shader());
+    add_shader(
+        ShadowTransmissionFragmentShader.intern(),
+        M::shadow_transmission_fragment_shader(),
+    );
     add_shader(DeferredVertexShader.intern(), M::deferred_vertex_shader());
     add_shader(
         DeferredFragmentShader.intern(),
@@ -377,6 +393,7 @@ impl Plugin for MaterialsPlugin {
                 .init_gpu_resource::<LightKeyCache>()
                 .init_gpu_resource::<SpecializedShadowMaterialPipelineCache>()
                 .init_resource::<DrawFunctions<Shadow>>()
+                .init_resource::<DrawFunctions<ShadowTransmission>>()
                 .init_resource::<RenderMaterialInstances>()
                 .allow_ambiguous_resource::<RenderMaterialInstances>()
                 .init_gpu_resource::<PendingMeshMaterialQueues>()
@@ -385,6 +402,7 @@ impl Plugin for MaterialsPlugin {
                 .allow_ambiguous_resource::<PendingShadowQueues>()
                 .add_render_command::<Shadow, DrawPrepass>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass>()
+                .add_render_command::<ShadowTransmission, DrawPrepass>()
                 .add_render_command::<Transparent3d, DrawMaterial>()
                 .add_render_command::<Opaque3d, DrawMaterial>()
                 .add_render_command::<AlphaMask3d, DrawMaterial>()
@@ -1487,6 +1505,9 @@ pub struct PrepassVertexShader;
 pub struct PrepassFragmentShader;
 
 #[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
+pub struct ShadowTransmissionFragmentShader;
+
+#[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct DeferredVertexShader;
 
 #[derive(ShaderLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
@@ -1526,6 +1547,8 @@ pub struct DeferredAlphaMaskDrawFunction;
 pub struct ShadowsDrawFunction;
 #[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
 pub struct ShadowsDepthOnlyDrawFunction;
+#[derive(DrawFunctionLabel, Debug, Hash, PartialEq, Eq, Clone, Default)]
+pub struct ShadowsTransmissionDrawFunction;
 
 /// Data prepared for a [`Material`] instance.
 pub struct PreparedMaterial {
@@ -1630,6 +1653,7 @@ where
             SRes<DrawFunctions<Opaque3dDeferred>>,
             SRes<DrawFunctions<AlphaMask3dDeferred>>,
             SRes<DrawFunctions<Shadow>>,
+            SRes<DrawFunctions<ShadowTransmission>>,
         ),
         SRes<MaterialShaders<M>>,
         M::Param,
@@ -1656,6 +1680,7 @@ where
                 opaque_deferred_draw_functions,
                 alpha_mask_deferred_draw_functions,
                 shadow_draw_functions,
+                shadow_transmission_draw_functions,
             ),
             material_shaders,
             material_param,
@@ -1693,38 +1718,46 @@ where
             .id::<DrawPrepass>();
         let draw_shadows = shadow_draw_functions.read().id::<DrawPrepass>();
         let draw_shadows_depth_only = shadow_draw_functions.read().id::<DrawDepthOnlyPrepass>();
+        let draw_shadows_transmission = shadow_transmission_draw_functions
+            .read()
+            .id::<DrawPrepass>();
 
-        let draw_functions = SmallVec::from_const([
-            (MainPassOpaqueDrawFunction.intern(), draw_opaque_pbr),
-            (MainPassAlphaMaskDrawFunction.intern(), draw_alpha_mask_pbr),
-            (
-                MainPassTransmissiveDrawFunction.intern(),
-                draw_transmissive_pbr,
-            ),
-            (
-                MainPassTransparentDrawFunction.intern(),
-                draw_transparent_pbr,
-            ),
-            (PrepassOpaqueDrawFunction.intern(), draw_opaque_prepass),
-            (
-                PrepassAlphaMaskDrawFunction.intern(),
-                draw_alpha_mask_prepass,
-            ),
-            (
-                PrepassOpaqueDepthOnlyDrawFunction.intern(),
-                draw_opaque_prepass_depth_only,
-            ),
-            (DeferredOpaqueDrawFunction.intern(), draw_opaque_deferred),
-            (
-                DeferredAlphaMaskDrawFunction.intern(),
-                draw_alpha_mask_deferred,
-            ),
-            (ShadowsDrawFunction.intern(), draw_shadows),
-            (
-                ShadowsDepthOnlyDrawFunction.intern(),
-                draw_shadows_depth_only,
-            ),
-        ]);
+        let draw_functions: SmallVec<[(InternedDrawFunctionLabel, DrawFunctionId); 11]> =
+            SmallVec::from_iter([
+                (MainPassOpaqueDrawFunction.intern(), draw_opaque_pbr),
+                (MainPassAlphaMaskDrawFunction.intern(), draw_alpha_mask_pbr),
+                (
+                    MainPassTransmissiveDrawFunction.intern(),
+                    draw_transmissive_pbr,
+                ),
+                (
+                    MainPassTransparentDrawFunction.intern(),
+                    draw_transparent_pbr,
+                ),
+                (PrepassOpaqueDrawFunction.intern(), draw_opaque_prepass),
+                (
+                    PrepassAlphaMaskDrawFunction.intern(),
+                    draw_alpha_mask_prepass,
+                ),
+                (
+                    PrepassOpaqueDepthOnlyDrawFunction.intern(),
+                    draw_opaque_prepass_depth_only,
+                ),
+                (DeferredOpaqueDrawFunction.intern(), draw_opaque_deferred),
+                (
+                    DeferredAlphaMaskDrawFunction.intern(),
+                    draw_alpha_mask_deferred,
+                ),
+                (ShadowsDrawFunction.intern(), draw_shadows),
+                (
+                    ShadowsDepthOnlyDrawFunction.intern(),
+                    draw_shadows_depth_only,
+                ),
+                (
+                    ShadowsTransmissionDrawFunction.intern(),
+                    draw_shadows_transmission,
+                ),
+            ]);
 
         let render_method = match material.opaque_render_method() {
             OpaqueRendererMethod::Forward => OpaqueRendererMethod::Forward,

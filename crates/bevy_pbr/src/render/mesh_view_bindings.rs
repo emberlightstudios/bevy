@@ -71,6 +71,8 @@ pub const VISIBILITY_RANGES_BINDING_INDEX: u32 = 11;
 pub const TONEMAPPING_LUT_TEXTURE_BINDING_INDEX: u32 = 15;
 pub const TONEMAPPING_LUT_SAMPLER_BINDING_INDEX: u32 = 16;
 pub const LINEAR_SAMPLER_BINDING_INDEX: u32 = 22;
+pub const POINT_SHADOW_TRANSMITTANCE_BINDING_INDEX: u32 = 33;
+pub const DIRECTIONAL_SHADOW_TRANSMITTANCE_BINDING_INDEX: u32 = 34;
 
 /// A `Linear/ClampToEdge` sampler shared across multiple view bindings
 #[derive(Resource)]
@@ -511,6 +513,38 @@ fn layout_entries(
         ),));
     }
 
+    // Shadow transmittance maps
+    entries = entries.extend_with_indices((
+        (
+            POINT_SHADOW_TRANSMITTANCE_BINDING_INDEX,
+            #[cfg(all(
+                not(target_abi = "sim"),
+                any(
+                    not(feature = "webgl"),
+                    not(target_family = "wasm"),
+                    feature = "webgpu"
+                )
+            ))]
+            texture_cube_array(TextureSampleType::Float { filterable: true }),
+            #[cfg(any(
+                target_abi = "sim",
+                all(feature = "webgl", target_family = "wasm", not(feature = "webgpu"))
+            ))]
+            texture_cube(TextureSampleType::Float { filterable: true }),
+        ),
+        (
+            DIRECTIONAL_SHADOW_TRANSMITTANCE_BINDING_INDEX,
+            #[cfg(any(
+                not(feature = "webgl"),
+                not(target_family = "wasm"),
+                feature = "webgpu"
+            ))]
+            texture_2d_array(TextureSampleType::Float { filterable: true }),
+            #[cfg(all(feature = "webgl", target_family = "wasm", not(feature = "webgpu")))]
+            texture_2d(TextureSampleType::Float { filterable: true }),
+        ),
+    ));
+
     let mut binding_array_entries = DynamicBindGroupLayoutEntries::new(ShaderStages::FRAGMENT);
     if layout_key.contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) {
         binding_array_entries = binding_array_entries.extend_with_indices((
@@ -790,6 +824,14 @@ pub fn prepare_mesh_view_bind_groups(
                 (2, &shadow_bindings.point_light_depth_texture_view),
                 (3, &shadow_samplers.shadow_comparison_sampler),
                 (4, &shadow_bindings.directional_light_depth_texture_view),
+                (
+                    POINT_SHADOW_TRANSMITTANCE_BINDING_INDEX,
+                    &shadow_bindings.point_light_transmittance_texture_view,
+                ),
+                (
+                    DIRECTIONAL_SHADOW_TRANSMITTANCE_BINDING_INDEX,
+                    &shadow_bindings.directional_light_transmittance_texture_view,
+                ),
                 (5, clusterable_objects_binding.clone()),
                 (
                     6,

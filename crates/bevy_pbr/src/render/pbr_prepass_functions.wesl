@@ -38,21 +38,19 @@ fn prepass_alpha_discard(material_flags: u32, alpha_cutoff: f32, output_color: v
     }
 }
 
-/// Samples the StandardMaterial's base color (including the base color texture, if any) and then
-/// invokes `prepass_alpha_discard` with the material's flags and alpha cutoff.
-fn prepass_sample_color_and_alpha_discard(in: VertexOutput) {
-
+/// Samples the StandardMaterial's base colour (including the base colour texture,
+/// if any) and returns it. Used by the prepass discard path and by translucent
+/// shadow transmission.
+fn prepass_sample_color(in: VertexOutput) -> vec4<f32> {
 @if(MAY_DISCARD) {
 @if(BINDLESS) {
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
     var output_color: vec4<f32> = pbr_bindings::material_array[material_indices[slot].material].base_color;
     let flags = pbr_bindings::material_array[material_indices[slot].material].flags;
-    let alpha_cutoff = pbr_bindings::material_array[material_indices[slot].material].alpha_cutoff;
 }
 @else {
     var output_color: vec4<f32> = pbr_bindings::material.base_color;
     let flags = pbr_bindings::material.flags;
-    let alpha_cutoff = pbr_bindings::material.alpha_cutoff;
 }
 
 @if(VERTEX_UVS) {
@@ -85,7 +83,27 @@ fn prepass_sample_color_and_alpha_discard(in: VertexOutput) {
     }
 }
 
-    prepass_alpha_discard(flags, alpha_cutoff, output_color);
+    return output_color;
+} @else {
+    return vec4<f32>(1.0);
+}
+}
+
+/// Samples the StandardMaterial's base color (including the base color texture, if any) and then
+/// invokes `prepass_alpha_discard` with the material's flags and alpha cutoff.
+fn prepass_sample_color_and_alpha_discard(in: VertexOutput) {
+@if(MAY_DISCARD) {
+@if(BINDLESS) {
+    let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+    let flags = pbr_bindings::material_array[material_indices[slot].material].flags;
+    let alpha_cutoff = pbr_bindings::material_array[material_indices[slot].material].alpha_cutoff;
+}
+@else {
+    let flags = pbr_bindings::material.flags;
+    let alpha_cutoff = pbr_bindings::material.alpha_cutoff;
+}
+
+    prepass_alpha_discard(flags, alpha_cutoff, prepass_sample_color(in));
 }
 }
 

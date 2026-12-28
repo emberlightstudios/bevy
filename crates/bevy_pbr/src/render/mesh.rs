@@ -190,6 +190,7 @@ impl Plugin for MeshRenderPlugin {
             BinnedRenderPhasePlugin::<Opaque3d, MeshPipeline>::new(self.debug_flags),
             BinnedRenderPhasePlugin::<AlphaMask3d, MeshPipeline>::new(self.debug_flags),
             BinnedRenderPhasePlugin::<Shadow, MeshPipeline>::new(self.debug_flags),
+            BinnedRenderPhasePlugin::<ShadowTransmission, MeshPipeline>::new(self.debug_flags),
             BinnedRenderPhasePlugin::<Opaque3dDeferred, MeshPipeline>::new(self.debug_flags),
             BinnedRenderPhasePlugin::<AlphaMask3dDeferred, MeshPipeline>::new(self.debug_flags),
             SortedRenderPhasePlugin::<Transmissive3d, MeshPipeline>::new(self.debug_flags),
@@ -3135,7 +3136,9 @@ bitflags::bitflags! {
         const INVERT_CULLING                    = 1 << 22;
         const PREPASS_READS_MATERIAL            = 1 << 23;
         const CONTACT_SHADOWS                   = 1 << 24;
-        const LAST_FLAG                         = Self::CONTACT_SHADOWS.bits();
+        const TRANSLUCENT_SHADOWS               = 1 << 25;
+        const SHADOW_TRANSMISSION               = 1 << 26;
+        const LAST_FLAG                         = Self::SHADOW_TRANSMISSION.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
