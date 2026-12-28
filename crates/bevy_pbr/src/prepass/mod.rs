@@ -705,7 +705,11 @@ impl PrepassPipeline {
                     CORE_3D_DEPTH_FORMAT
                 },
                 depth_write_enabled: Some(!shadow_transmission),
-                depth_compare: Some(CompareFunction::GreaterEqual),
+                depth_compare: Some(if shadow_transmission {
+                    CompareFunction::Always
+                } else {
+                    CompareFunction::GreaterEqual
+                }),
                 stencil: StencilState {
                     front: StencilFaceState::IGNORE,
                     back: StencilFaceState::IGNORE,

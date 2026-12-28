@@ -13,12 +13,8 @@ fn fragment(in: prepass_io::VertexOutput) -> ShadowTransmissionOutput {
 
 @if(MAY_DISCARD) {
     let base_color = pbr_prepass_functions::prepass_sample_color(in);
-    let transmittance =
-        vec3<f32>(1.0) - base_color.a * (vec3<f32>(1.0) - base_color.rgb);
-    out.transmittance = vec4<f32>(
-        clamp(transmittance, vec3<f32>(0.0), vec3<f32>(1.0)),
-        1.0,
-    );
+    let transmittance = clamp(base_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    out.transmittance = vec4<f32>(transmittance, 1.0);
 } @else {
     out.transmittance = vec4<f32>(1.0);
 }

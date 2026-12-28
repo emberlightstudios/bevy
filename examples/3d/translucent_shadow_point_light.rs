@@ -6,7 +6,7 @@
 //! that half is tinted red onto the floor. The light uses
 //! `translucent_shadows: true`.
 //!
-//! Run with `cargo run --example translucent_half_cubes`.
+//! Run with `cargo run --example translucent_shadow_point_light`.
 //! Pass `--shot output.png` to save one frame and exit; add `--opaque` to
 //! compare against the default opaque shadow casting.
 
@@ -20,6 +20,7 @@ use bevy::{
 
 const SHOT_SETTLE_FRAMES: u32 = 300;
 const SHOT_EXIT_DELAY_FRAMES: u32 = 60;
+const ORBIT_ANGULAR_SPEED: f32 = 0.35;
 
 #[derive(Resource)]
 struct ScreenshotRequest {
@@ -31,6 +32,28 @@ struct ScreenshotRequest {
 #[derive(Resource)]
 struct ExampleSettings {
     translucent_shadows: bool,
+}
+
+#[derive(Component)]
+struct OrbitCamera {
+    center: Vec3,
+    radius: f32,
+    camera_height: f32,
+    azimuth_radians: f32,
+    angular_speed_radians_per_second: f32,
+}
+
+impl OrbitCamera {
+    fn from_transform(center: Vec3, camera_transform: &Transform, angular_speed: f32) -> Self {
+        let offset = camera_transform.translation - center;
+        Self {
+            center,
+            radius: offset.xz().length(),
+            camera_height: camera_transform.translation.y,
+            azimuth_radians: offset.z.atan2(offset.x),
+            angular_speed_radians_per_second: angular_speed,
+        }
+    }
 }
 
 fn main() {
@@ -47,7 +70,8 @@ fn main() {
         .insert_resource(ExampleSettings {
             translucent_shadows,
         })
-        .add_systems(Startup, setup);
+        .add_systems(Startup, setup)
+        .add_systems(Update, orbit_camera);
 
     if let Some(path) = shot_path() {
         app.insert_resource(ScreenshotRequest {
@@ -167,9 +191,16 @@ fn setup(
         Transform::from_xyz(0.0, height * 0.5, 0.0),
     ));
 
+    let camera_transform =
+        Transform::from_xyz(2.2, 4.4, 9.4).looking_at(Vec3::new(0.0, 1.1, 0.0), Vec3::Y);
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(2.2, 4.4, 9.4).looking_at(Vec3::new(0.0, 1.1, 0.0), Vec3::Y),
+        camera_transform,
+        OrbitCamera::from_transform(
+            Vec3::new(0.0, 1.1, 0.0),
+            &camera_transform,
+            ORBIT_ANGULAR_SPEED,
+        ),
     ));
 }
 
@@ -183,6 +214,19 @@ fn shot_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn orbit_camera(time: Res<Time>, mut cameras: Query<(&mut Transform, &mut OrbitCamera)>) {
+    for (mut transform, mut orbit) in &mut cameras {
+        orbit.azimuth_radians += orbit.angular_speed_radians_per_second * time.delta_secs();
+        transform.translation = orbit.center
+            + Vec3::new(
+                orbit.radius * orbit.azimuth_radians.cos(),
+                orbit.camera_height - orbit.center.y,
+                orbit.radius * orbit.azimuth_radians.sin(),
+            );
+        transform.look_at(orbit.center, Vec3::Y);
+    }
 }
 
 fn capture_shot(

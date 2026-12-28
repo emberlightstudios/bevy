@@ -418,6 +418,36 @@ fn apply_pbr_lighting(
     lighting_input.Ba = in.anisotropy_B;
 }
 
+    // Alpha-blended materials act as thin coloured filters when a light has
+    // translucent shadows enabled. Shade the back side of the pane so the
+    // visible surface shows the same transmitted light that reaches receivers
+    // behind it, instead of relying only on ambient light.
+    var blend_transmissive_input = lighting_input;
+    blend_transmissive_input.layers[LAYER_BASE].NdotV = 1.0;
+    blend_transmissive_input.layers[LAYER_BASE].N = -in.N;
+    blend_transmissive_input.layers[LAYER_BASE].R = vec3<f32>(0.0);
+    blend_transmissive_input.layers[LAYER_BASE].perceptual_roughness = 1.0;
+    blend_transmissive_input.layers[LAYER_BASE].roughness = 1.0;
+    blend_transmissive_input.P = in.world_position.xyz;
+    blend_transmissive_input.V = -in.V;
+    // The sampled shadow transmittance map already carries the glass tint of
+    // every pane along the light ray, including this pane and any panes behind
+    // it, so the lobe itself stays white.
+    blend_transmissive_input.diffuse_color =
+        vec3<f32>(1.0 - metallic) * (1.0 - specular_transmission);
+    blend_transmissive_input.metallic = 0.0;
+    blend_transmissive_input.F0_dielectric = vec3<f32>(0.0);
+    blend_transmissive_input.F0_metallic = vec3<f32>(0.0);
+    blend_transmissive_input.F_ab = vec2<f32>(0.1);
+@if(STANDARD_MATERIAL_CLEARCOAT) {
+    blend_transmissive_input.layers[LAYER_CLEARCOAT].NdotV = 0.0;
+    blend_transmissive_input.layers[LAYER_CLEARCOAT].N = vec3<f32>(0.0);
+    blend_transmissive_input.layers[LAYER_CLEARCOAT].R = vec3<f32>(0.0);
+    blend_transmissive_input.layers[LAYER_CLEARCOAT].perceptual_roughness = 0.0;
+    blend_transmissive_input.layers[LAYER_CLEARCOAT].roughness = 0.0;
+    blend_transmissive_input.clearcoat_strength = 0.0;
+}
+
     // And do the same for transmissive if we need to.
     @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION)
     var transmissive_lighting_input: lighting::LightingInput;
@@ -507,6 +537,26 @@ fn apply_pbr_lighting(
         let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);
         direct_light += light_contrib * shadow * transmittance;
 
+        if (diffuse_transmission == 0.0
+                && (in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND) != 0u
+                && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            var transmitted_shadow: f32 = 1.0;
+            if ((view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                transmitted_shadow = shadows::fetch_point_shadow(
+                    light_id,
+                    diffuse_transmissive_lobe_world_position,
+                    -in.world_normal,
+                    in.frag_coord.xy,
+                );
+            }
+            let transmitted_light_contrib =
+                lighting::point_light(light_id, &blend_transmissive_input, enable_diffuse, true);
+            direct_light += transmitted_light_contrib * transmitted_shadow * transmittance;
+        }
+
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
         // world position, inverted normal and view vectors, and the following simplified
@@ -525,7 +575,7 @@ fn apply_pbr_lighting(
 
         let transmitted_light_contrib =
             lighting::point_light(light_id, &transmissive_lighting_input, enable_diffuse, true);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
+        transmitted_light += transmitted_light_contrib * transmitted_shadow * transmittance;
 }
     }
 
@@ -579,6 +629,27 @@ fn apply_pbr_lighting(
         let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);
         direct_light += light_contrib * shadow * transmittance;
 
+        if (diffuse_transmission == 0.0
+                && (in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND) != 0u
+                && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && (view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            var transmitted_shadow: f32 = 1.0;
+            if ((view_bindings::clustered_lights.data[light_id].flags &
+                    mesh_view_types::POINT_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                transmitted_shadow = shadows::fetch_spot_shadow(
+                    light_id,
+                    diffuse_transmissive_lobe_world_position,
+                    -in.world_normal,
+                    view_bindings::clustered_lights.data[light_id].shadow_map_near_z,
+                    in.frag_coord.xy,
+                );
+            }
+            let transmitted_light_contrib =
+                lighting::spot_light(light_id, &blend_transmissive_input, enable_diffuse);
+            direct_light += transmitted_light_contrib * transmitted_shadow * transmittance;
+        }
+
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
         // world position, inverted normal and view vectors, and the following simplified
@@ -603,7 +674,7 @@ fn apply_pbr_lighting(
 
         let transmitted_light_contrib =
             lighting::spot_light(light_id, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
+        transmitted_light += transmitted_light_contrib * transmitted_shadow * transmittance;
 }
     }
 
@@ -658,6 +729,27 @@ fn apply_pbr_lighting(
         light_contrib = shadows::cascade_debug_visualization(light_contrib, i, view_z);
         direct_light += light_contrib * shadow * transmittance;
 
+        if (diffuse_transmission == 0.0
+                && (in.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND) != 0u
+                && (in.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u
+                && ((*light).flags &
+                    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_TRANSLUCENT_SHADOWS_BIT) != 0u) {
+            var transmitted_shadow: f32 = in.directional_shadow_factor;
+            if (((*light).flags &
+                    mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+                transmitted_shadow *= shadows::fetch_directional_shadow(
+                    i,
+                    diffuse_transmissive_lobe_world_position,
+                    -in.world_normal,
+                    view_z,
+                    in.frag_coord.xy,
+                );
+            }
+            let transmitted_light_contrib =
+                lighting::directional_light(i, &blend_transmissive_input, enable_diffuse);
+            direct_light += transmitted_light_contrib * transmitted_shadow * transmittance;
+        }
+
 @if(STANDARD_MATERIAL_DIFFUSE_TRANSMISSION) {
         // NOTE: We use the diffuse transmissive color, the second Lambertian lobe's calculated
         // world position, inverted normal and view vectors, and the following simplified
@@ -676,7 +768,7 @@ fn apply_pbr_lighting(
 
         let transmitted_light_contrib =
             lighting::directional_light(i, &transmissive_lighting_input, enable_diffuse);
-        transmitted_light += transmitted_light_contrib * transmitted_shadow;
+        transmitted_light += transmitted_light_contrib * transmitted_shadow * transmittance;
 }
     }
 

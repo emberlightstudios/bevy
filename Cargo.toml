@@ -1708,17 +1708,17 @@ doc-scrape-examples = true
 
 [package.metadata.example.translucent_window]
 name = "Translucent Window Shadows"
-description = "A directional light casting four coloured shadows through a four-pane translucent window"
+description = "A directional light casting coloured shadows through a single window and two windows in series"
 category = "3D Rendering"
 wasm = false
 
 [[example]]
-name = "translucent_half_cubes"
-path = "examples/3d/translucent_half_cubes.rs"
+name = "translucent_shadow_point_light"
+path = "examples/3d/translucent_shadow_point_light.rs"
 doc-scrape-examples = true
 
-[package.metadata.example.translucent_half_cubes]
-name = "Translucent Half-Cube Shadows"
+[package.metadata.example.translucent_shadow_point_light]
+name = "Translucent Point Light Shadows"
 description = "A point light inside two half-cubes, one opaque and one red translucent"
 category = "3D Rendering"
 wasm = false
